@@ -1,7 +1,9 @@
-"""Multi-layer perceptron, as in Karami et al. (2011).
+"""Multi-layer perceptron, based on Karami et al. (2011).
 
-92 inputs -> 21 hidden neurons (tanh) -> 5 linear outputs, trained on MSE.
-Each class is a 5-bit code written with -1/+1.
+92 inputs -> 21 hidden neurons (tanh) -> outputs, in one of three variants:
+  "binary"   the paper: 5 linear outputs, each class a 5-bit code of -1/+1, MSE loss
+  "onehot"   one linear output per class: +1 for the class, -1 elsewhere, MSE loss
+  "softmax"  one output per class, turned into probabilities, cross-entropy loss
 """
 
 import numpy as np
@@ -40,13 +42,43 @@ def mse(Y, T):
     return np.mean((Y - T) ** 2)
 
 
+def softmax(Y):
+    E = np.exp(Y - Y.max(axis=1, keepdims=True))     # subtract max to avoid overflow
+    return E / E.sum(axis=1, keepdims=True)
+
+
+def cross_entropy(P, T):
+    """Mean over photos of -log(probability given to the correct class). T: one-hot of 0/1."""
+    p_correct = (P * T).sum(axis=1)       # probability of the right letter, per photo
+    return -np.mean(np.log(p_correct))
+
+
 class MLP:
-    def __init__(self, n_in, n_hidden, n_out, seed=0):
+    def __init__(self, n_in, n_hidden, n_classes, output="binary", seed=0):
+        """output: "binary" (the paper's 5-bit code), "onehot" or "softmax"."""
+        self.output = output
+        self.n_classes = n_classes
+        n_out = 5 if output == "binary" else n_classes
         rng = np.random.default_rng(seed)
         self.W1 = rng.normal(0, 1 / np.sqrt(n_in), (n_in, n_hidden))
         self.b1 = np.zeros(n_hidden)
         self.W2 = rng.normal(0, 1 / np.sqrt(n_hidden), (n_hidden, n_out))
         self.b2 = np.zeros(n_out)
+
+    def targets(self, y):
+        """Class indices -> what the network should output for them."""
+        if self.output == "binary":
+            return encode(y)
+        if self.output == "onehot":
+            return np.eye(self.n_classes)[y] * 2 - 1
+        if self.output == "softmax":
+            return np.eye(self.n_classes)[y]
+
+    def loss(self, Y, T):
+        """Cross-entropy for softmax, MSE for binary and one-hot."""
+        if self.output == "softmax":
+            return cross_entropy(softmax(Y), T)
+        return mse(Y, T)
 
     def forward(self, X):
         """X (n, n_in) -> outputs Y (n, n_out). Saves X and the hidden layer H for backward."""
@@ -55,31 +87,37 @@ class MLP:
         return self.H @ self.W2 + self.b2
 
     def backward(self, Y, T):
-        """Gradients of mse(Y, T) with respect to W1, b1, W2, b2."""
-        dY = 2 * (Y - T) / Y.size    # derivative of MSE with respect to Y
-        dW2 = self.H.T @ dY          # derivative of MSE with respect to W2
-        db2 = dY.sum(axis=0)         # derivative of MSE with respect to b2
-        dH = dY @ self.W2.T          # derivative of MSE with respect to H
-        dZ = dH * (1 - self.H ** 2)  # derivative of tanh
-        dW1 = self.X.T @ dZ          # derivative of MSE with respect to W1
-        db1 = dZ.sum(axis=0)         # derivative of MSE with respect to b1
+        """Gradients of the loss with respect to W1, b1, W2, b2."""
+        if self.output == "softmax":
+            dY = (softmax(Y) - T) / len(Y)  # derivative of cross-entropy with respect to Y
+        else:
+            dY = 2 * (Y - T) / Y.size    # derivative of MSE with respect to Y
+        dW2 = self.H.T @ dY              # derivative of the loss with respect to W2
+        db2 = dY.sum(axis=0)             # ... b2
+        dH = dY @ self.W2.T              # ... H
+        dZ = dH * (1 - self.H ** 2)      # derivative of tanh
+        dW1 = self.X.T @ dZ              # ... W1
+        db1 = dZ.sum(axis=0)             # ... b1
         return {"W1": dW1, "b1": db1, "W2": dW2, "b2": db2}
-        
-    def fit(self, X, T, epochs=6000, lr=0.01, momentum=0.9):
-        """Full-batch gradient descent with momentum. Returns the loss of every epoch."""
-        # Later: adaptive learning rate
-        velocities = {name: np.zeros_like(getattr(self, name)) for name in ["W1", "b1", "W2", "b2"]}        
+
+    def fit(self, X, y, epochs=6000, lr=0.01, momentum=0.9):
+        """Full-batch gradient descent with momentum. y: class indices. Returns the loss of every epoch."""
+        T = self.targets(y)
+        velocities = {name: np.zeros_like(getattr(self, name)) for name in ["W1", "b1", "W2", "b2"]}
         losses = []
         for _ in range(epochs):
             Y = self.forward(X)
-            loss = mse(Y, T)
-            losses.append(loss)
+            losses.append(self.loss(Y, T))
             grads = self.backward(Y, T)
             for name in grads:
                 velocities[name] = momentum * velocities[name] - lr * grads[name]
                 setattr(self, name, getattr(self, name) + velocities[name])
         return losses
 
-    def predict(self, X, n_classes):
-        """Class indices for X."""
-        return decode(self.forward(X), n_classes)
+    def predict(self, X):
+        """Class indices for X: the nearest code for binary, the highest output otherwise."""
+        Y = self.forward(X)
+        if self.output == "binary":
+            return decode(Y, self.n_classes)
+        else:
+            return np.argmax(Y, axis=1)
